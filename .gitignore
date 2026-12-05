@@ -1,0 +1,46 @@
+node_modules/
+coverage/
+dist/
+build/
+.npm-cache/
+.cache/
+
+# Environment variables and local package credentials
+.env*
+!.env.example
+.npmrc
+
+# Local uploads, book files, and database backups
+uploads/
+private-books/
+.private-books/
+storage/
+backups/
+*.dump
+*.sql
+*.sqlite
+*.sqlite3
+*.db
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Private keys and local credentials
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+secrets/
+credentials*.json
+service-account*.json
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Making Sure Not To Commit
+.env.example
