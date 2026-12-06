@@ -41,6 +41,3 @@ service-account*.json
 # OS files
 .DS_Store
 Thumbs.db
-
-# Making Sure Not To Commit
-.env.example

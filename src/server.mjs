@@ -4,7 +4,7 @@ import multer from 'multer';
 import { MongoClient } from 'mongodb';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { BookProcessingError, convertPdfToPageImages, validateCoverImage } from './book-processing.mjs';
-import { bookStorage } from './book-storage.mjs';
+import { bookStorage, configureBookStorage } from './book-storage.mjs';
 import {
   decryptAesGcm, deriveBookStorageKey, derivePinWrapKey, encryptAesGcm,
   hashSecret, hashToken, paystackSignatureValid, pinWrapIterations, randomToken,
@@ -23,6 +23,7 @@ if (!process.env.SESSION_SECRET || Buffer.byteLength(process.env.SESSION_SECRET)
 const mongo = new MongoClient(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
 await mongo.connect();
 const db = mongo.db(process.env.MONGODB_DB || 'learnly');
+await configureBookStorage(db);
 const users = db.collection('users');
 const sessions = db.collection('sessions');
 const books = db.collection('books');

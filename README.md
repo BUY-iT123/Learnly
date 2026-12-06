@@ -14,7 +14,7 @@ The API health check is `GET /health`. Do not share `.env` or database/payment k
 
 ## Deploy
 
-Create a Render web service from this backend folder. Use `npm install` as the build command and `npm start` as the start command. Add the values from `.env.example` to Render's environment settings. Set `FRONTEND_ORIGIN` to the exact Cloudflare Pages origin. Run `npm run db:init` once with the MongoDB URI set. In Cloudflare Pages set `REACT_APP_API_URL` to the Render service origin, then rebuild the frontend.
+Create a Render web service from this backend folder. Use `npm install` as the build command and `npm start` as the start command. Add the values from `.env.example` to Render's environment settings and set `STORAGE_MODE=mongodb`. Set `FRONTEND_ORIGIN` to the exact Cloudflare Pages origin. Run `npm run db:init` once with the MongoDB URI set. In Cloudflare Pages set `REACT_APP_API_URL` to the Render service origin, then rebuild the frontend.
 
 Add the Paystack webhook URL `https://YOUR-RENDER-SERVICE/api/payments/webhook` in Paystack. The API checks Paystack's signed webhook and confirms the payment with Paystack before marking it paid.
 
@@ -22,4 +22,10 @@ Add the Paystack webhook URL `https://YOUR-RENDER-SERVICE/api/payments/webhook` 
 
 The API supports student signup/login, one active student session per account, salted password/PIN hashes, PIN setup and five-try/15-minute lockout, store/library data, payment initialization and server-side payment confirmation, support destination, separate admin login, admin book listing, paid-purchase listing, and admin-only book upload. Admin book upload stores the original PDF and cover privately, converts PDF pages into private PNG images, and lists the book only after conversion succeeds.
 
-The existing UI is retained. Local assets are stored under `.private-books` (or `BOOK_STORAGE_DIR`), outside the static client and ignored by Git. `LocalBookStorage` is an adapter boundary for moving the same relative object keys to Cloudflare R2 later. Render's local filesystem is ephemeral, so configure R2 before relying on uploaded books in a deployed service. The original PDF has no public URL: `GET /api/books/:id/pdf` sends it as a normal PDF attachment only to a signed-in student with a confirmed purchase. The student can keep that PDF in Downloads and open it offline, but a normal PDF can be copied or shared and is no longer protected by the website's PIN. The encrypted page-image reader endpoints remain unavailable.
+Book assets are private and use the same relative storage keys with either the local adapter (`STORAGE_MODE=local`) or MongoDB GridFS (`STORAGE_MODE=mongodb`). Use `local` for development and `mongodb` on Render; production defaults to MongoDB if the setting is omitted. GridFS uses the existing Atlas database, in the `book_assets.files` and `book_assets.chunks` collections. The storage adapter is the boundary for a future storage provider.
+
+To copy existing local assets into Atlas, run `npm run storage:migrate` on the computer that has `.private-books`, with `.env` pointing to the intended Atlas database. The migration verifies every file by reading it back and comparing its size and SHA-256 hash. It does not delete the local files, so keep them until the GridFS copy and deployment have been confirmed. Configure Render with the same database and `STORAGE_MODE=mongodb`; no API route or response changes are needed.
+
+The migration prints the local bytes verified and the total GridFS bucket size. To check Atlas capacity, open the cluster in Atlas, inspect its Metrics/Disk Usage information, and compare it with the storage limit shown for the cluster's tier. GridFS file and chunk records count toward that database storage.
+
+The original PDF is encrypted before storage. The existing PDF route returns only the encrypted bytes after session, paid-purchase, and PIN checks; it does not return the original PDF. Page and cover routes retain their existing access controls.

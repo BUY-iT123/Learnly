@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
-    "db:init": "node src/init-db.mjs"
+    "db:init": "node src/init-db.mjs",
+    "storage:migrate": "node src/migrate-local-book-storage.mjs"
   },
   "engines": {
     "node": ">=20"
