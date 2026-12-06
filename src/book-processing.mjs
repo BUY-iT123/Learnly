@@ -1,6 +1,6 @@
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { execFile as execFileCallback } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -158,11 +158,22 @@ async function convertWithPoppler(pdfBuffer, onPage) {
 
     stage = 'poppler-render';
     await execFile('pdftoppm', ['-png', '-scale-to', '3000', inputPath, outputPrefix], { windowsHide: true, timeout: Math.max(120_000, pageCount * 30_000), maxBuffer: 4 * 1024 * 1024 });
+    stage = 'poppler-list-pages';
+    const outputFiles = await readdir(tempDirectory);
+    const pageFiles = new Map();
+    for (const fileName of outputFiles) {
+      const match = /^page-(\d+)\.png$/i.exec(fileName);
+      if (match) pageFiles.set(Number(match[1]), path.join(tempDirectory, fileName));
+    }
+    if (pageCount === 1 && outputFiles.includes('page.png')) pageFiles.set(1, path.join(tempDirectory, 'page.png'));
+
     const pages = [];
     for (let currentPageNumber = 1; currentPageNumber <= pageCount; currentPageNumber += 1) {
       pageNumber = currentPageNumber;
       stage = 'poppler-read-page';
-      const image = await readFile(`${outputPrefix}-${pageNumber}.png`);
+      const pagePath = pageFiles.get(pageNumber);
+      if (!pagePath) throw new BookProcessingError('PDF_RENDER_FAILED', `Page ${pageNumber} could not be converted.`, { stage, pageNumber });
+      const image = await readFile(pagePath);
       if (image.length < 24 || image.toString('hex', 0, 8) !== '89504e470d0a1a0a') {
         throw new BookProcessingError('PDF_RENDER_FAILED', `Page ${pageNumber} could not be converted.`, { stage, pageNumber });
       }
