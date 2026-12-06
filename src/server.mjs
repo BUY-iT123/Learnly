@@ -118,7 +118,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Device-Id');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
     res.setHeader('Vary', 'Origin');
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
@@ -273,9 +273,9 @@ app.get('/api/purchases', studentAuth, async (req,res,next) => {
   try {
     const list = await purchases.find({ user_id:req.user._id, status:'paid' }).sort({ paid_at:-1 }).toArray();
     const bookIds = [...new Set(list.map(item => item.book_id))];
-    const bookList = await books.find({ _id:{ $in:bookIds } }).toArray();
+    const bookList = await books.find({ _id:{ $in:bookIds }, status:'published' }).toArray();
     const byId = new Map(bookList.map(item => [item._id,item]));
-    res.json({ purchases:list.map(item => ({ id:item._id, book_id:item.book_id, status:item.status, downloaded_at:item.downloaded_at || null, book:bookView(byId.get(item.book_id) || {}) })) });
+    res.json({ purchases:list.filter(item => byId.has(item.book_id)).map(item => ({ id:item._id, book_id:item.book_id, status:item.status, downloaded_at:item.downloaded_at || null, book:bookView(byId.get(item.book_id)) })) });
   } catch (error) { next(error); }
 });
 
@@ -515,10 +515,10 @@ app.post('/api/admin/auth/login', async (req,res,next) => {
 });
 app.get('/api/admin/session',adminAuth,(_req,res)=>res.json({admin:true}));
 app.post('/api/admin/auth/logout',adminAuth,async(req,res,next)=>{try{await adminSessions.updateOne({_id:req.adminSession._id},{$set:{revoked_at:new Date()}});clearCookie(res,'learnly_admin');res.status(204).end();}catch(error){next(error);}});
-app.get('/api/admin/books',adminAuth,async(_req,res,next)=>{try{const list=await books.find({}).sort({created_at:-1}).toArray();res.json({books:list.map(adminBookView)});}catch(error){next(error);}});
+app.get('/api/admin/books',adminAuth,async(_req,res,next)=>{try{const list=await books.find({status:{$ne:'deleted'}}).sort({created_at:-1}).toArray();res.json({books:list.map(adminBookView)});}catch(error){next(error);}});
 app.get('/api/admin/books/:id/cover',adminAuth,async(req,res,next)=>{
   try {
-    const book=await books.findOne({_id:String(req.params.id)},{projection:{cover_key:1,cover_type:1}});
+    const book=await books.findOne({_id:String(req.params.id),status:{$ne:'deleted'}},{projection:{cover_key:1,cover_type:1}});
     if(!book)return fail(res,404,'BOOK_NOT_FOUND','No books yet.');
     const image=await bookStorage.get(book.cover_key);
     res.set({'Content-Type':book.cover_type,'Content-Disposition':'inline','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
@@ -591,6 +591,91 @@ app.post('/api/admin/books',adminAuth,(req,res,next)=>bookUpload(req,res,error=>
     if(error instanceof BookProcessingError)return fail(res,400,error.code,error.message);
     next(error);
   }
+});
+
+app.put('/api/admin/books/:id',adminAuth,(req,res,next)=>bookUpload(req,res,error=>{
+  if(!error)return next();
+  if(error instanceof multer.MulterError && error.code==='LIMIT_FILE_SIZE') {
+    const message=error.field==='cover'?'Cover picture is too large. Choose an image under 5 MB.':'Book file is too large. Choose a PDF under 100 MB.';
+    return fail(res,413,'UPLOAD_TOO_LARGE',message);
+  }
+  if(error instanceof multer.MulterError)return fail(res,400,'INVALID_UPLOAD','Choose one cover picture and one book PDF.');
+  next(error);
+}),async(req,res,next)=>{
+  const bookId=String(req.params.id);
+  const book=await books.findOne({_id:bookId,status:{$ne:'deleted'}});
+  if(!book)return fail(res,404,'BOOK_NOT_FOUND','This book is not available.');
+  const title=String(req.body?.title || '').trim();
+  const author=String(req.body?.author || '').trim();
+  const description=String(req.body?.description || '').trim();
+  const priceNaira=String(req.body?.price_naira || '').trim();
+  const coverFile=req.files?.cover?.[0];
+  const pdfFile=req.files?.book_pdf?.[0];
+  const priceParts=priceNaira.split('.');
+  const priceKobo=priceParts.length===2 ? Number(priceParts[0])*100+Number(priceParts[1].padEnd(2,'0')) : Number(priceNaira)*100;
+  if(!title)return fail(res,400,'INVALID_TITLE','Enter the title.');
+  if(!author)return fail(res,400,'INVALID_AUTHOR','Enter the author.');
+  if(!/^\d+(?:\.\d{1,2})?$/.test(priceNaira) || !Number.isSafeInteger(priceKobo) || priceKobo<=0)return fail(res,400,'INVALID_PRICE','Enter the price.');
+  if(title.length>160)return fail(res,400,'INVALID_TITLE','Title must be 160 characters or fewer.');
+  if(author.length>120)return fail(res,400,'INVALID_AUTHOR','Author must be 120 characters or fewer.');
+  if(description.length>4000)return fail(res,400,'INVALID_DESCRIPTION','Description must be 4,000 characters or fewer.');
+  if(coverFile && coverFile.size>maxCoverBytes)return fail(res,413,'COVER_TOO_LARGE','Cover picture is too large. Choose an image under 5 MB.');
+  if(pdfFile && pdfFile.size>maxPdfBytes)return fail(res,413,'PDF_TOO_LARGE','Book file is too large. Choose a PDF under 100 MB.');
+  if(pdfFile && pdfFile.buffer.subarray(0,1024).indexOf(Buffer.from('%PDF-'))<0)return fail(res,400,'INVALID_PDF','Book file must be a valid PDF.');
+
+  let coverType=null;
+  if(coverFile) {
+    try { coverType=await validateCoverImage(coverFile.buffer); }
+    catch(error) { if(error instanceof BookProcessingError)return fail(res,400,error.code,error.message); return next(error); }
+  }
+
+  const revisionPrefix=`books/${bookId}/revisions/${randomUUID()}`;
+  const createdKeys=[];
+  const changes={title,author,description,price_kobo:priceKobo,updated_at:new Date()};
+  let committed=false;
+  try {
+    if(coverFile) {
+      const coverKey=`${revisionPrefix}/cover.${coverType.extension}`;
+      await bookStorage.put(coverKey,coverFile.buffer); createdKeys.push(coverKey);
+      changes.cover_key=coverKey; changes.cover_type=coverType.mime;
+    }
+    if(pdfFile) {
+      const bookKey=randomBytes(32);
+      const pdfKey=`${revisionPrefix}/source/original.pdf`;
+      await bookStorage.put(pdfKey,encryptAesGcm(pdfFile.buffer,bookKey)); createdKeys.push(pdfKey);
+      const pageRecords=await convertPdfToPageImages(pdfFile.buffer,async({pageNumber,width,height,image})=>{
+        const pageKey=`${revisionPrefix}/encrypted-pages/${String(pageNumber).padStart(6,'0')}.bin`;
+        await bookStorage.put(pageKey,encryptAesGcm(image,bookKey)); createdKeys.push(pageKey);
+        return {page_number:pageNumber,object_key:pageKey,content_type:'application/octet-stream',width,height,encrypted:true};
+      });
+      changes.source_pdf_key=pdfKey; changes.source_pdf_encrypted=true;
+      changes.page_count=pageRecords.length; changes.pages=pageRecords;
+      changes.book_key_wrapped=encryptAesGcm(bookKey,bookStorageKey).toString('base64');
+      changes.encryption_version=1; changes.published_at=new Date();
+    }
+    const result=await books.updateOne({_id:bookId,status:{$ne:'deleted'}},{$set:changes});
+    if(!result.matchedCount)throw Object.assign(new Error('This book is not available.'),{code:'BOOK_NOT_FOUND'});
+    committed=true;
+  } catch(error) {
+    if(!committed)await Promise.all(createdKeys.map(key=>bookStorage.remove(key).catch(()=>{})));
+    if(error.code==='BOOK_NOT_FOUND')return fail(res,404,'BOOK_NOT_FOUND','This book is not available.');
+    if(error instanceof BookProcessingError)return fail(res,400,error.code,error.message);
+    return next(error);
+  }
+
+  const obsoleteKeys=[...(coverFile?[book.cover_key]:[]),...(pdfFile?[book.source_pdf_key,...(book.pages||[]).map(page=>page.object_key),...(book.legacy_page_keys||[])]:[])].filter(key=>key && !createdKeys.includes(key));
+  await Promise.all(obsoleteKeys.map(key=>bookStorage.remove(key).catch(error=>console.error('Could not remove replaced private book asset:',error.message))));
+  res.json({book:adminBookView({...book,...changes})});
+});
+
+app.delete('/api/admin/books/:id',adminAuth,async(req,res,next)=>{
+  try {
+    const bookId=String(req.params.id);
+    const result=await books.updateOne({_id:bookId,status:{$ne:'deleted'}},{$set:{status:'deleted',deleted_at:new Date(),updated_at:new Date()}});
+    if(!result.matchedCount)return fail(res,404,'BOOK_NOT_FOUND','This book is not available.');
+    await bookStorage.removeBook(bookId).catch(error=>console.error('Could not remove deleted private book assets:',error.message));
+    res.json({deleted:true});
+  } catch(error){next(error);}
 });
 
 app.get('/api/books/:id/pdf',studentAuth,async(req,res,next)=>{
