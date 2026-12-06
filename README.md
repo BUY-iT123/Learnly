@@ -22,6 +22,8 @@ Add the Paystack webhook URL `https://YOUR-RENDER-SERVICE/api/payments/webhook` 
 
 The API supports student signup/login, one active student session per account, salted password/PIN hashes, PIN setup and five-try/15-minute lockout, store/library data, payment initialization and server-side payment confirmation, support destination, separate admin login, admin book listing, paid-purchase listing, and admin-only book upload. Admin book upload stores the original PDF and cover privately, converts PDF pages into private PNG images, and lists the book only after conversion succeeds.
 
+If PDF conversion fails, the browser still receives a generic error; the server log records the failing conversion stage and the underlying renderer error without logging the PDF contents.
+
 Book assets are private and use the same relative storage keys with either the local adapter (`STORAGE_MODE=local`) or MongoDB GridFS (`STORAGE_MODE=mongodb`). Use `local` for development and `mongodb` on Render; production defaults to MongoDB if the setting is omitted. GridFS uses the existing Atlas database, in the `book_assets.files` and `book_assets.chunks` collections. The storage adapter is the boundary for a future storage provider.
 
 To copy existing local assets into Atlas, run `npm run storage:migrate` on the computer that has `.private-books`, with `.env` pointing to the intended Atlas database. The migration verifies every file by reading it back and comparing its size and SHA-256 hash. It does not delete the local files, so keep them until the GridFS copy and deployment have been confirmed. Configure Render with the same database and `STORAGE_MODE=mongodb`; no API route or response changes are needed.

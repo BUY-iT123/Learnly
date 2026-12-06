@@ -13,11 +13,26 @@ const MAX_PAGE_PIXELS = 16_000_000;
 const RENDER_SCALE = 2.5;
 
 export class BookProcessingError extends Error {
-  constructor(code, message) {
-    super(message);
+  constructor(code, message, { cause, stage, pageNumber } = {}) {
+    super(message, cause ? { cause } : undefined);
     this.name = 'BookProcessingError';
     this.code = code;
+    this.stage = stage;
+    this.pageNumber = pageNumber;
   }
+}
+
+function logPdfProcessingFailure(error, stage, pageNumber) {
+  const cause = error.cause || error;
+  const details = {
+    stage: error.stage || stage,
+    pageNumber: error.pageNumber || pageNumber,
+    errorName: cause.name || 'Error',
+    errorCode: typeof cause.code === 'string' || typeof cause.code === 'number' ? cause.code : undefined,
+    errorMessage: String(cause.message || error.message || 'Unknown PDF processing error').slice(0, 1000),
+  };
+  if (cause.stderr) details.stderr = String(cause.stderr).slice(0, 1000);
+  console.error('Learnly PDF processing failed:', JSON.stringify(details));
 }
 
 export function detectCoverType(buffer) {
@@ -48,12 +63,15 @@ export async function convertPdfToPageImages(pdfBuffer, onPage) {
   }
 
   let document;
+  let stage = 'poppler';
+  let pageNumber;
   try {
     // Prefer Poppler when installed. Its renderer handles some PDFs that crash
     // the native canvas renderer on Windows.
     const popplerPages = await convertWithPoppler(pdfBuffer, onPage);
     if (popplerPages) return popplerPages;
 
+    stage = 'pdfjs-open';
     const task = pdfjs.getDocument({
       data: new Uint8Array(pdfBuffer),
       disableFontFace: false,
@@ -67,7 +85,9 @@ export async function convertPdfToPageImages(pdfBuffer, onPage) {
     if (document.numPages > MAX_PAGES) throw new BookProcessingError('TOO_MANY_PAGES', `Book file has too many pages. Maximum is ${MAX_PAGES}.`);
 
     const pages = [];
-    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
+    for (let currentPageNumber = 1; currentPageNumber <= document.numPages; currentPageNumber += 1) {
+      pageNumber = currentPageNumber;
+      stage = 'pdfjs-page-setup';
       const page = await document.getPage(pageNumber);
       const base = page.getViewport({ scale: RENDER_SCALE });
       const pixelScale = Math.min(1, Math.sqrt(MAX_PAGE_PIXELS / (base.width * base.height)));
@@ -80,14 +100,18 @@ export async function convertPdfToPageImages(pdfBuffer, onPage) {
 
       const canvas = createCanvas(width, height);
       const context = canvas.getContext('2d');
+      let pageStage = 'pdfjs-render';
       try {
+        stage = pageStage;
         await page.render({ canvasContext: context, viewport }).promise;
+        stage = pageStage = 'png-encode';
         const image = await canvas.encode('png');
+        stage = pageStage = 'store-page';
         const stored = await onPage({ pageNumber, width, height, image: Buffer.from(image) });
         pages.push({ page_number: pageNumber, width, height, content_type: 'image/png', object_key: stored?.object_key });
       } catch (error) {
         if (error instanceof BookProcessingError) throw error;
-        throw new BookProcessingError('PDF_RENDER_FAILED', 'Book file must be a readable PDF.');
+        throw new BookProcessingError('PDF_RENDER_FAILED', 'Book file must be a readable PDF.', { cause: error, stage: pageStage, pageNumber });
       } finally {
         page.cleanup();
         canvas.width = 0;
@@ -96,8 +120,11 @@ export async function convertPdfToPageImages(pdfBuffer, onPage) {
     }
     return pages;
   } catch (error) {
-    if (error instanceof BookProcessingError) throw error;
-    throw new BookProcessingError('PDF_RENDER_FAILED', 'Book file must be a readable PDF.');
+    const failure = error instanceof BookProcessingError
+      ? error
+      : new BookProcessingError('PDF_RENDER_FAILED', 'Book file must be a readable PDF.', { cause: error, stage, pageNumber });
+    logPdfProcessingFailure(failure, stage, pageNumber);
+    throw failure;
   } finally {
     await document?.destroy().catch(() => {});
   }
@@ -115,33 +142,40 @@ async function convertWithPoppler(pdfBuffer, onPage) {
   }
 
   let tempDirectory;
+  let stage = 'poppler-temp-setup';
+  let pageNumber;
   try {
     tempDirectory = await mkdtemp(path.join(os.tmpdir(), 'learnly-pdf-'));
     const inputPath = path.join(tempDirectory, 'input.pdf');
     const outputPrefix = path.join(tempDirectory, 'page');
     await writeFile(inputPath, pdfBuffer, { flag: 'wx' });
 
+    stage = 'poppler-pdfinfo';
     const { stdout: info } = await execFile('pdfinfo', [inputPath], { windowsHide: true, timeout: 30_000, maxBuffer: 2 * 1024 * 1024 });
     const pageCount = Number(info.match(/^Pages:\s+(\d+)/m)?.[1]);
     if (!Number.isInteger(pageCount) || pageCount < 1) throw new BookProcessingError('INVALID_PDF', 'Book file must contain at least one page.');
     if (pageCount > MAX_PAGES) throw new BookProcessingError('TOO_MANY_PAGES', `Book file has too many pages. Maximum is ${MAX_PAGES}.`);
 
+    stage = 'poppler-render';
     await execFile('pdftoppm', ['-png', '-scale-to', '3000', inputPath, outputPrefix], { windowsHide: true, timeout: Math.max(120_000, pageCount * 30_000), maxBuffer: 4 * 1024 * 1024 });
     const pages = [];
-    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
+    for (let currentPageNumber = 1; currentPageNumber <= pageCount; currentPageNumber += 1) {
+      pageNumber = currentPageNumber;
+      stage = 'poppler-read-page';
       const image = await readFile(`${outputPrefix}-${pageNumber}.png`);
       if (image.length < 24 || image.toString('hex', 0, 8) !== '89504e470d0a1a0a') {
-        throw new BookProcessingError('PDF_RENDER_FAILED', `Page ${pageNumber} could not be converted.`);
+        throw new BookProcessingError('PDF_RENDER_FAILED', `Page ${pageNumber} could not be converted.`, { stage, pageNumber });
       }
       const width = image.readUInt32BE(16);
       const height = image.readUInt32BE(20);
+      stage = 'store-page';
       const stored = await onPage({ pageNumber, width, height, image });
       pages.push({ page_number: pageNumber, width, height, content_type: 'image/png', object_key: stored?.object_key });
     }
     return pages;
   } catch (error) {
     if (error instanceof BookProcessingError) throw error;
-    throw new BookProcessingError('PDF_RENDER_FAILED', 'Book file must be a readable PDF.');
+    throw new BookProcessingError('PDF_RENDER_FAILED', 'Book file must be a readable PDF.', { cause: error, stage, pageNumber });
   } finally {
     if (tempDirectory) await rm(tempDirectory, { recursive: true, force: true }).catch(() => {});
   }
